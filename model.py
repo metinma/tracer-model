@@ -8,7 +8,6 @@ from scipy.signal import medfilt
 
 WELLS = ["b", "c", "d", "e", "f"]
 INJECTOR = "a1"
-MAX_CONDITION = 10.0            # above this the tensor is not resolvable
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FIG_DIR = os.path.join(BASE_DIR, "figures")
 RESULTS_FILE = os.path.join(BASE_DIR, "results.txt")
@@ -39,7 +38,7 @@ MILLIDARCY = 9.869233e-16   # [m2]
 
 
 def main():
-    """Fit every well, compute permeability and anisotropy, save plots and the results table."""
+    """Fit every well, compute permeability, save plots and the results table."""
     os.makedirs(FIG_DIR, exist_ok=True)
 
     wells = {w: load_well(w) for w in [INJECTOR] + WELLS}
@@ -51,66 +50,55 @@ def main():
     for w in WELLS:
         btc = process_btc(*load_btc(w))
         L = geometry[w]["distance"]
+        azimuth, plunge = orientation(geometry[w]["direction"])
         fits = fit_models(btc, L)
         plot_fits(w, btc, fits)
         dz, dP = TABLE_1[w]
         for name, fit in fits.items():
             p, se = fit["params"], fit["errors"]
             t_name = next(iter(p))          # t_c, t_m or t_b
-            t_adv = p[t_name]
-            v = L / (t_adv * DAY)
-            v_err = v * se[t_name] / t_adv
+            rel_err = se[t_name] / p[t_name]
+            v = L / (p[t_name] * DAY)
             k, h_cubic = permeability(v, dz, dP)
-            k_err = k * se[t_name] / t_adv
-            k_by_model.setdefault(name, {})[w] = k
-            values = dict(FIXED_VALUES[name])
-            values["L"] = (L, "")
-            rows.append([w.upper(), SHORT_NAMES[name],
-                         cell(values, "L", "{:.0f}"), f"{v * DAY:.2f}±{v_err * DAY:.2f}",
-                         cell(values, "alpha_L", "{:.0f}"), cell(values, "phi_m", "{:.3f}"), cell(values, "h", "{:.3f}", 1e3),
-                         f"{p['A']:.2f}", f"{k / MILLIDARCY:.0f}±{k_err / MILLIDARCY:.0f}", f"{h_cubic * 1e6:.1f}",
+            k_by_model.setdefault(name, []).append(k)
+            fixed = MODELS[name]["fixed"]
+            rows.append([w.upper(), MODELS[name]["short"], f"{L:.0f}", f"{azimuth:.0f}/{plunge:.0f}",
+                         f"{v * DAY:.2f}±{rel_err * v * DAY:.2f}",
+                         cell(fixed, "alpha_L", "{:.0f}"), cell(fixed, "phi_m", "{:.3f}"), cell(fixed, "h", "{:.3f}", 1e3),
+                         f"{p['A']:.2f}", f"{k / MILLIDARCY:.0f}±{rel_err * k / MILLIDARCY:.0f}", f"{h_cubic * 1e6:.1f}",
                          "-", f"{fit['rmse']:.3f}"])
 
-    # Anisotropy in the fault plane.
-    tensor_wells = WELLS
-    e1, e2, _ = fault_plane(geometry)
-    for name, k_by_well in k_by_model.items():
-        k = [k_by_well[w] for w in tensor_wells]
-        t = permeability_tensor(k, [geometry[w]["direction"] for w in tensor_wells], e1, e2)
-        if t["cond"] > MAX_CONDITION or t["k_min"] <= 0:
-            # Tensor not resolvable: report the geometric mean of k.
-            k_text = f"{np.exp(np.mean(np.log(k))) / MILLIDARCY:.0f}"
-            anisotropy = f"n/r (cond {t['cond']:.0f})"
-        else:
-            k_text = f"{t['k_max'] / MILLIDARCY:.0f}/{t['k_min'] / MILLIDARCY:.0f}"
-            anisotropy = f"{t['k_max'] / t['k_min']:.1f} at {t['azimuth']:.0f}/{t['plunge']:.0f}"
-        rows.append(["".join(tensor_wells).upper(), SHORT_NAMES[name], "-", "-", "-", "-",
-                     "-", "-", k_text, "-", anisotropy, "-"])
+    # The wells span only ~25 degrees in the fault plane, too narrow to resolve a
+    # permeability tensor: report the geometric mean and the spread between wells.
+    for name, k in k_by_model.items():
+        rows.append(["".join(WELLS).upper(), MODELS[name]["short"], "-", "-", "-", "-", "-", "-", "-",
+                     f"{np.exp(np.mean(np.log(k))) / MILLIDARCY:.0f}", "-", f"{max(k) / min(k):.1f}", "-"])
 
-    header = ["Well", "Model", "L (m)", "v (m/d)", "aL (m)", "phi_m", "h (mm)", "A",
+    header = ["Well", "Model", "L (m)", "Az/plunge", "v (m/d)", "aL (m)", "phi_m", "h (mm)", "A",
               "k (mD)", "h_cubic (um)", "k_max/k_min", "RMSE"]
     write_table(header, rows, RESULTS_FILE)
 
 
-# Table 2 values reported for each model, as (value, marker).
-FIXED_VALUES = {
-    "Uniform porous - Sauty (1980)": {"alpha_L": (TABLE_2["sauty"]["alpha_L"], "")},
+# Name in the results table, Table 2 values held fixed, and plot style (Figure 1 of the brief).
+MODELS = {
+    "Uniform porous - Sauty (1980)": {
+        "short": "Sauty 2-D (Eq. 39-42)",
+        "fixed": {"alpha_L": TABLE_2["sauty"]["alpha_L"]},
+        "style": {"ls": "--"}},
     "Single fracture - Bullivant & Sul.(1989)": {
-        "h": (TABLE_2["bullivant_single_fracture"]["h"], "")},
+        "short": "B&O single fracture",
+        "fixed": {"h": TABLE_2["bullivant_single_fracture"]["h"]},
+        "style": {"ls": "-."}},
     "Fracture-matrix - Bullivant & Sul. (1989)": {
-        "phi_m": (TABLE_2["bullivant_fracture_matrix"]["phi_matrix"], ""),
-        "h": (TABLE_2["bullivant_fracture_matrix"]["h"], "")},
+        "short": "B&O fracture-matrix",
+        "fixed": {"phi_m": TABLE_2["bullivant_fracture_matrix"]["phi_matrix"],
+                  "h": TABLE_2["bullivant_fracture_matrix"]["h"]},
+        "style": {"ls": ":"}},
     "Fracture-matrix - Houseworth et al. (2013)": {
-        "phi_m": (TABLE_2["bullivant_fracture_matrix"]["phi_matrix"], ""),
-        "h": (TABLE_2["houseworth"]["h"], "")},
-}
-
-# Model names used in the results table.
-SHORT_NAMES = {
-    "Uniform porous - Sauty (1980)": "Sauty 2-D (Eq. 39-42)",
-    "Single fracture - Bullivant & Sul.(1989)": "B&O single fracture",
-    "Fracture-matrix - Bullivant & Sul. (1989)": "B&O fracture-matrix",
-    "Fracture-matrix - Houseworth et al. (2013)": "Houseworth",
+        "short": "Houseworth",
+        "fixed": {"phi_m": TABLE_2["bullivant_fracture_matrix"]["phi_matrix"],
+                  "h": TABLE_2["houseworth"]["h"]},
+        "style": {"ls": "-", "marker": "x", "markevery": 40, "ms": 4}},
 }
 
 
@@ -118,8 +106,7 @@ def cell(values, key, fmt, scale=1.0):
     """Format a table value; '-' if the model has none."""
     if key not in values:
         return "-"
-    value, marker = values[key]
-    return fmt.format(value * scale) + marker
+    return fmt.format(values[key] * scale)
 
 
 def write_table(header, rows, path):
@@ -374,49 +361,10 @@ def permeability(v, dz, dP):
     return k, np.sqrt(12.0 * k)
 
 
-def fault_plane(geometry):
-    """Best-fit plane through the well-fault intersections.
-
-    Returns unit vectors along strike (e1), down-dip (e2) and normal to the plane.
-    """
-    pts = np.array([g["point"] for g in geometry.values()])
-    normal = np.linalg.svd(pts - pts.mean(axis=0))[2][-1]
-    e1 = np.cross([0.0, 0.0, 1.0], normal)
-    e1 /= np.linalg.norm(e1)
-    e2 = np.cross(normal, e1)
-    if e2[2] > 0:
-        e2 = -e2
-    return e1, e2, normal
-
-
-def permeability_tensor(k, directions, e1, e2):
-    """Fit a 2-D permeability tensor K in the fault plane from k_i = n_i^T K n_i.
-
-    Needs at least three well directions that are not parallel.
-    """
-    n = np.array([[d @ e1, d @ e2] for d in directions])
-    n /= np.linalg.norm(n, axis=1)[:, None]
-    A = np.column_stack([n[:, 0] ** 2, 2.0 * n[:, 0] * n[:, 1], n[:, 1] ** 2])
-    k = np.asarray(k)
-    # Relative residuals, so every well counts equally.
-    (a, b, c), *_ = np.linalg.lstsq(A / k[:, None], np.ones_like(k), rcond=None)
-    values, vectors = np.linalg.eigh(np.array([[a, b], [b, c]]))
-    v_max = vectors[0, 1] * e1 + vectors[1, 1] * e2          # direction of k_max
-    if v_max[2] > 0:
-        v_max = -v_max
-    azimuth = np.degrees(np.arctan2(v_max[0], v_max[1])) % 360.0
-    plunge = np.degrees(np.arcsin(-v_max[2]))
-    return {"k_max": values[1], "k_min": values[0], "azimuth": azimuth,
-            "plunge": plunge, "cond": np.linalg.cond(A)}
-
-
-# Line style of each model in the plots (Figure 1 of the brief).
-STYLES = {
-    "Uniform porous - Sauty (1980)": {"ls": "--"},
-    "Single fracture - Bullivant & Sul.(1989)": {"ls": "-."},
-    "Fracture-matrix - Bullivant & Sul. (1989)": {"ls": ":"},
-    "Fracture-matrix - Houseworth et al. (2013)": {"ls": "-", "marker": "x", "markevery": 40, "ms": 4},
-}
+def orientation(direction):
+    """Azimuth (from north) and plunge (down positive) of a unit vector, in degrees."""
+    x, y, z = direction
+    return np.degrees(np.arctan2(x, y)) % 360.0, np.degrees(np.arcsin(-z))
 
 
 def plot_fits(well, btc, fits):
@@ -426,10 +374,9 @@ def plot_fits(well, btc, fits):
 
     fig, ax = plt.subplots(figsize=(7, 4.5))
     ax.plot(t, y, "o", ms=4, mfc="none", color="k", label="Measurement")
-    for name, style in STYLES.items():
-        fit = fits[name]
+    for name, fit in fits.items():
         ax.plot(t_fine, fit["func"](t_fine, *fit["params"].values()),
-                color="k", lw=1, label=name, **style)
+                color="k", lw=1, label=name, **MODELS[name]["style"])
     ax.axvline(t[-1], color="0.5", lw=0.8)
     ax.text(t[-1], 1.12, " end of data", color="0.5", fontsize=8, va="top")
     ax.set_xlabel("time (days)")
