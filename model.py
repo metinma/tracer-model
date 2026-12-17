@@ -50,23 +50,26 @@ def main():
     rows, k_by_model = [], {}
     for w in WELLS:
         btc = process_btc(*load_btc(w))
-        fits = fit_models(btc, TABLE_1[w][0])
+        L = geometry[w]["distance"]
+        fits = fit_models(btc, L)
         plot_fits(w, btc, fits)
         dz, dP = TABLE_1[w]
         for name, fit in fits.items():
-            p = fit["params"]
-            L = p.get("L", dz)              # fitted path length, else dz
-            t_adv = next(iter(p.values()))  # t_c, t_m or t_b
+            p, se = fit["params"], fit["errors"]
+            t_name = next(iter(p))          # t_c, t_m or t_b
+            t_adv = p[t_name]
             v = L / (t_adv * DAY)
+            v_err = v * se[t_name] / t_adv
             k, h_cubic = permeability(v, dz, dP)
+            k_err = k * se[t_name] / t_adv
             k_by_model.setdefault(name, {})[w] = k
             values = dict(FIXED_VALUES[name])
-            values.update({key: (val, "*") for key, val in p.items() if key in ("L", "h")})
-            values.setdefault("L", (L, ""))
+            values["L"] = (L, "")
             rows.append([w.upper(), SHORT_NAMES[name],
-                         cell(values, "L", "{:.0f}"), f"{v * DAY:.2f}",
+                         cell(values, "L", "{:.0f}"), f"{v * DAY:.2f}±{v_err * DAY:.2f}",
                          cell(values, "alpha_L", "{:.0f}"), cell(values, "phi_m", "{:.3f}"), cell(values, "h", "{:.3f}", 1e3),
-                         f"{k / MILLIDARCY:.0f}", f"{h_cubic * 1e6:.1f}", "-", f"{fit['rmse']:.3f}"])
+                         f"{p['A']:.2f}", f"{k / MILLIDARCY:.0f}±{k_err / MILLIDARCY:.0f}", f"{h_cubic * 1e6:.1f}",
+                         "-", f"{fit['rmse']:.3f}"])
 
     # Anisotropy in the fault plane.
     tensor_wells = WELLS
@@ -82,9 +85,9 @@ def main():
             k_text = f"{t['k_max'] / MILLIDARCY:.0f}/{t['k_min'] / MILLIDARCY:.0f}"
             anisotropy = f"{t['k_max'] / t['k_min']:.1f} at {t['azimuth']:.0f}/{t['plunge']:.0f}"
         rows.append(["".join(tensor_wells).upper(), SHORT_NAMES[name], "-", "-", "-", "-",
-                     "-", k_text, "-", anisotropy, "-"])
+                     "-", "-", k_text, "-", anisotropy, "-"])
 
-    header = ["Well", "Model", "L (m)", "v (m/d)", "aL (m)", "phi_m", "h (mm)",
+    header = ["Well", "Model", "L (m)", "v (m/d)", "aL (m)", "phi_m", "h (mm)", "A",
               "k (mD)", "h_cubic (um)", "k_max/k_min", "RMSE"]
     write_table(header, rows, RESULTS_FILE)
 
@@ -93,10 +96,10 @@ def main():
 FIXED_VALUES = {
     "Uniform porous - Sauty (1980)": {"alpha_L": (TABLE_2["sauty"]["alpha_L"], "")},
     "Single fracture - Bullivant & Sul.(1989)": {
-        "alpha_L": (TABLE_2["sauty"]["alpha_L"], ""),
         "h": (TABLE_2["bullivant_single_fracture"]["h"], "")},
     "Fracture-matrix - Bullivant & Sul. (1989)": {
-        "phi_m": (TABLE_2["bullivant_fracture_matrix"]["phi_matrix"], "")},
+        "phi_m": (TABLE_2["bullivant_fracture_matrix"]["phi_matrix"], ""),
+        "h": (TABLE_2["bullivant_fracture_matrix"]["h"], "")},
     "Fracture-matrix - Houseworth et al. (2013)": {
         "phi_m": (TABLE_2["bullivant_fracture_matrix"]["phi_matrix"], ""),
         "h": (TABLE_2["houseworth"]["h"], "")},
@@ -170,13 +173,14 @@ def process_btc(t, C, background_percentile=5, kernel=5, arrival_fraction=0.05):
 
 
 def geometric_parameters(wells, fault):
-    """Well-fault intersections and the direction from A1 to each producer."""
+    """Well-fault intersections, and the distance and direction from A1 to each producer."""
     points = {w: fault_intersection(xyz, fault) for w, xyz in wells.items()}
 
     geometry = {}
     for w in WELLS:
         v = points[w] - points[INJECTOR]
-        geometry[w] = {"point": points[w], "direction": v / np.linalg.norm(v)}
+        distance = np.linalg.norm(v)
+        geometry[w] = {"point": points[w], "distance": distance, "direction": v / distance}
     geometry[INJECTOR] = {"point": points[INJECTOR]}
     return geometry
 
@@ -275,58 +279,61 @@ def houseworth(t, t_b, w, k):
     return np.where(after, np.exp(log_shape(s) - log_shape(s_p)), 0.0)
 
 
-def fit_models(btc, dz):
+def fit_models(btc, L):
     """Fit the four models to one well, with the Table 2 values held fixed.
 
-    Fitted: the time scale of every model, the path length L (Sauty, single
-    fracture), the aperture h (B&O fracture-matrix; 3 mm cannot fit) and the
-    cross-flow k (Houseworth). dz is the first guess for L.
+    L is the A1-producer distance along the fault, the same for every model.
+    Fitted: the time scale of every model, an amplitude A on C/C_max and the
+    cross-flow k (Houseworth, not in Table 2).
     """
     t_end, t_p = btc["t"][-1], btc["t_peak"]
     times = np.linspace(btc["t_arrival"], t_end, 8)
-    lengths = (0.5 * dz, dz, 2.0 * dz)
 
     # Sauty: the producer is on the flow axis (y = 0), so alpha_T drops out.
     alpha_L = TABLE_2["sauty"]["alpha_L"]
 
-    # Single fracture: Taylor dispersion (Eq. 4) plus mechanical dispersion
-    # alpha_L u, as real fractures disperse more than parallel plates.
+    # Single fracture: Taylor dispersion only, Eq. 4 and 8.
     h_sf = TABLE_2["bullivant_single_fracture"]["h"]
 
-    def w_single_fracture(t_m, L):
-        """w = L / (alpha_L + D_Tr / u), with D_Tr / u = u h^2 / (210 D_0)."""
-        u = L / (t_m * DAY)
-        return L / (alpha_L + u * h_sf**2 / (210.0 * D_0))
+    def w_single_fracture(t_m):
+        """w = u L / D_Tr with D_Tr = u^2 h^2 / (210 D_0) (Eq. 4), so w = 210 D_0 t_m / h^2."""
+        return 210.0 * D_0 * t_m * DAY / h_sf**2
 
     # Fracture-matrix models share phi_m (not given for Houseworth; same rock).
     phi_m = TABLE_2["bullivant_fracture_matrix"]["phi_matrix"]
+    h_bo = TABLE_2["bullivant_fracture_matrix"]["h"]
     h_hw = TABLE_2["houseworth"]["h"]
 
-    def w_fracture_matrix(h, t_b, phi_m):
-        """w = h^2 / (t_b D_m phi_m^2), the same group in B&O and Houseworth."""
+    def w_fracture_matrix(h, t_b):
+        """w = h^2 / (t_b D_m phi_m^2), the same group in B&O and Houseworth.
+
+        B&O Eq. 13-14 use the bulk matrix diffusivity, D_m(B&O) = phi_m D_M.
+        """
         return h**2 / (t_b * DAY * D_M * phi_m**2)
+
+    amplitudes = (0.8, 1.0, 1.2)
 
     # name: (function, parameter names, starting points, lower bounds, upper bounds)
     setups = {
         "Uniform porous - Sauty (1980)": (
-            lambda t, t_c, L: sauty(t, t_c, L / alpha_L), ["t_c", "L"],
-            [[t0, L] for t0 in times for L in lengths],
-            [1.0, 10.0], [10.0 * t_end, 1e4]),
+            lambda t, t_c, A: A * sauty(t, t_c, L / alpha_L), ["t_c", "A"],
+            [[t0, A] for t0 in times for A in amplitudes],
+            [1.0, 0.1], [10.0 * t_end, 3.0]),
         "Single fracture - Bullivant & Sul.(1989)": (
-            lambda t, t_m, L: bullivant_single_fracture(t, t_m, w_single_fracture(t_m, L)),
-            ["t_m", "L"],
-            [[t0, L] for t0 in times for L in lengths],
-            [1.0, 10.0], [10.0 * t_end, 1e4]),
+            lambda t, t_m, A: A * bullivant_single_fracture(t, t_m, w_single_fracture(t_m)),
+            ["t_m", "A"],
+            [[t0, A] for t0 in times for A in amplitudes],
+            [1.0, 0.1], [10.0 * t_end, 3.0]),
         "Fracture-matrix - Bullivant & Sul. (1989)": (
-            lambda t, t_b, h: bullivant_fracture_matrix(t, t_b, w_fracture_matrix(h, t_b, phi_m)),
-            ["t_b", "h"],
-            [[f * t_p, h] for f in (0.2, 0.5, 0.8) for h in (5e-5, 2e-4, 1e-3)],
-            [1.0, 1e-6], [t_p, 1e-2]),
+            lambda t, t_b, A: A * bullivant_fracture_matrix(t, t_b, w_fracture_matrix(h_bo, t_b)),
+            ["t_b", "A"],
+            [[f * t_p, A] for f in (0.2, 0.5, 0.8, 0.95) for A in amplitudes],
+            [1.0, 0.1], [t_p, 3.0]),
         "Fracture-matrix - Houseworth et al. (2013)": (
-            lambda t, t_b, k: houseworth(t, t_b, w_fracture_matrix(h_hw, t_b, phi_m), k),
-            ["t_b", "k"],
-            [[f * t_p, k] for f in (0.2, 0.5, 0.8) for k in (0.0, 0.1, 1.0, 10.0)],
-            [1.0, 0.0], [t_p, 1e2]),
+            lambda t, t_b, k, A: A * houseworth(t, t_b, w_fracture_matrix(h_hw, t_b), k),
+            ["t_b", "k", "A"],
+            [[f * t_p, k, A] for f in (0.2, 0.5, 0.8) for k in (0.0, 0.1, 1.0, 10.0) for A in amplitudes],
+            [1.0, 0.0, 0.1], [t_p, 1e2, 3.0]),
     }
 
     return {name: fit_model(func, names, starts, lower, upper, btc)
@@ -334,7 +341,10 @@ def fit_models(btc, dz):
 
 
 def fit_model(func, names, starts, lower, upper, btc):
-    """Weighted least squares on C/C_max from several starting points; keep the best."""
+    """Weighted least squares on C/C_max from several starting points; keep the best.
+
+    Standard errors come from the Jacobian at the optimum, s^2 (J^T J)^-1.
+    """
     t, y, sw = btc["t"], btc["C"] / btc["C_peak"], np.sqrt(btc["weights"])
 
     def residuals(p):
@@ -347,8 +357,11 @@ def fit_model(func, names, starts, lower, upper, btc):
         if best is None or res.cost < best.cost:
             best = res
 
+    s2 = 2.0 * best.cost / (len(t) - len(best.x))
+    errors = np.sqrt(np.diag(np.linalg.pinv(best.jac.T @ best.jac)) * s2)
     rmse = np.sqrt(np.mean((func(t, *best.x) - y) ** 2))
-    return {"func": func, "params": dict(zip(names, best.x)), "rmse": rmse}
+    return {"func": func, "params": dict(zip(names, best.x)),
+            "errors": dict(zip(names, errors)), "rmse": rmse}
 
 
 def permeability(v, dz, dP):
@@ -417,10 +430,12 @@ def plot_fits(well, btc, fits):
         fit = fits[name]
         ax.plot(t_fine, fit["func"](t_fine, *fit["params"].values()),
                 color="k", lw=1, label=name, **style)
+    ax.axvline(t[-1], color="0.5", lw=0.8)
+    ax.text(t[-1], 1.12, " end of data", color="0.5", fontsize=8, va="top")
     ax.set_xlabel("time (days)")
     ax.set_ylabel("$c/c_{max}$")
     ax.set_xlim(0.0, 1000.0)
-    ax.set_ylim(0.0, 1.1)
+    ax.set_ylim(0.0, 1.15)
     ax.set_yticks([0, 0.2, 0.4, 0.6, 0.8, 1.0], ["0", ".2", ".4", ".6", ".8", "1"])
     ax.grid(color="0.85")
     ax.legend(loc="upper right", frameon=False, fontsize=8)
