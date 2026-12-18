@@ -139,8 +139,8 @@ def sauty_uniform(t, t_c, P, y_R=0.0):
     return peak_scaled(log_shape, P * t / t_c, np.sqrt(a2 + 4.0) - 2.0)   # Eqs. 32, 41
 
 
-# Sauty (1980) Eqs. 22-23 (radial flow, P > 3) and Bullivant & O'Sullivan (1989) Eqs. 8-9.
-def inverse_gaussian(t, t_m, Pe):
+# Bullivant & O'Sullivan (1989) Eqs. 8-9, single fracture.
+def bullivant_single_fracture(t, t_m, Pe):
     def log_shape(x):
         return -1.5 * np.log(x) - Pe * (1.0 - x) ** 2 / (4.0 * x)
 
@@ -161,7 +161,6 @@ def houseworth(t, t_b, w, k=0.0):
 
 
 # Table 2 values fixed; theta[0] of each shape is the travel time [days].
-# style None: left out of the figures, as in Figure 1.
 def build_models(inputs, length, t_end, t_peak):
     alpha_L, D_0, D_m, phi_m = (inputs[k] for k in ("alpha_L", "D_0", "D_m", "phi_m"))
     P = length / alpha_L
@@ -178,13 +177,6 @@ def build_models(inputs, length, t_end, t_peak):
         return h**2 / (t_b * D_m * phi_m**2)
 
     return {
-        "Radial flow - Sauty (1980)": {
-            "short": "Sauty radial",
-            "shape": lambda t, t_c: inverse_gaussian(t, t_c, P),
-            "grids": [travel],
-            "dispersivity": lambda t_c: alpha_L,
-            "uncertain": ("alpha_L",),
-            "style": None},
         "Uniform porous - Sauty (1980)": {
             "short": "Sauty uniform",
             "shape": lambda t, t_c: sauty_uniform(t, t_c, P),
@@ -194,7 +186,7 @@ def build_models(inputs, length, t_end, t_peak):
             "style": {"ls": "--"}},
         "Single fracture - Bullivant & Sul.(1989)": {
             "short": "B&O single fracture",
-            "shape": lambda t, t_m: inverse_gaussian(t, t_m, pe_single(t_m)),
+            "shape": lambda t, t_m: bullivant_single_fracture(t, t_m, pe_single(t_m)),
             "grids": [travel],
             "dispersivity": lambda t_m: length / pe_single(t_m),
             "uncertain": ("h_single", "D_0"),
@@ -398,9 +390,8 @@ def plot_fits(btc, fits, path):
         ax.plot(btc["t"], btc["y"], "o", color="k", mfc="none", ms=3.5, mew=0.6,
                 label="Measurement")
         for name, f in fits.items():
-            if f["model"]["style"] is not None:
-                ax.plot(t_line, f["A"] * f["model"]["shape"](t_line, *f["theta"]),
-                        color="k", label=name, **f["model"]["style"])
+            ax.plot(t_line, f["A"] * f["model"]["shape"](t_line, *f["theta"]),
+                    color="k", label=name, **f["model"]["style"])
         ax.set_xlim(0.0, 1000.0)
         ax.set_ylim(0.0, 1.1)
         ticks = np.round(np.arange(0.0, 1.01, 0.2), 1)
@@ -415,10 +406,10 @@ def plot_fits(btc, fits, path):
 # Error bars: sensitivity range.
 def plot_permeability(fits, sensitivity, path):
     wells = list(fits)
-    names = [n for n, f in fits[wells[0]].items() if f["model"]["style"] is not None]
+    names = list(fits[wells[0]])
     with plt.rc_context(figure_style()):
         fig, ax = plt.subplots(figsize=(6.5, 4.0))
-        for j, (name, marker) in enumerate(zip(names, "os^vx")):
+        for j, (name, marker) in enumerate(zip(names, "osvx")):
             x = np.arange(len(wells)) + (j - (len(names) - 1) / 2) * 0.1
             k = np.array([fits[w][name]["k"] for w in wells]) / 9.869233e-16
             ratios = np.array([[r[w] for by_factor in sensitivity[name].values()
