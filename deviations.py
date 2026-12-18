@@ -30,27 +30,29 @@ def main(well="b"):
     four = ["sauty", "single", "matrix", "houseworth"]
 
     figures = [
-        ("01_sauty_radial_flow", "Sauty radial-flow solution (Eq. 23 in Figure 1) left out",
+        ("01_sauty_radial_flow", "With Sauty radial flow (Eq. 23)", "Without Sauty radial flow",
          [curves[n] for n in ["radial", *four]], [curves[n] for n in four], {}),
-        ("02_fracture_matrix_aperture",
-         f"B&O fracture-matrix aperture: Table 2 3 mm vs one fitted aperture {h_shared * 1e3:.3f} mm",
+        ("02_fracture_matrix_aperture", "B&O fracture-matrix, h = 3 mm (Table 2)",
+         f"B&O fracture-matrix, h = {h_shared * 1e3:.3f} mm (fitted, all wells)",
          [curves["matrix_table_2"]], [curves["matrix"]], {}),
-        ("03_single_fracture_dispersion",
-         "B&O single fracture: Taylor dispersion only vs plus alpha_L = 150 m",
+        ("03_single_fracture_dispersion", "B&O single fracture, Taylor dispersion only",
+         "B&O single fracture, Taylor + alpha_L = 150 m",
          [curves["single_taylor"]], [curves["single"]], {}),
-        ("04_path_length",
-         f"Path length: Table 1 dz = {dz:.0f} m vs fault distance L = {case['length']:.0f} m",
+        ("04_path_length", f"Path length = Table 1 dz = {dz:.0f} m",
+         f"Path length = fault distance L = {case['length']:.0f} m",
          [dz_curves[n] for n in four], [curves[n] for n in four], {"length": dz}),
-        ("05_fitted_dispersivity", "Sauty alpha_L: fitted vs Table 2 (150 m)",
+        ("05_fitted_dispersivity", "Sauty, alpha_L fitted", "Sauty, alpha_L = 150 m (Table 2)",
          [curves["sauty_free"]], [curves["sauty"]], {}),
-        ("06_amplitude", "Amplitude on c/c_max: fixed at 1 vs fitted",
+        ("06_amplitude", "Amplitude A = 1", "Amplitude A fitted",
          [{**curves[n], "amplitude_range": (1.0, 1.0)} for n in four], [curves[n] for n in four],
          {}),
-        ("07_data_cleaning", "Data: raw vs zeros dropped, background removed, time weights",
+        ("07_data_cleaning", "Raw data, equal weights",
+         "Zeros dropped, background removed, time weights",
          [curves[n] for n in four], [curves[n] for n in four], {"btc": raw}),
     ]
-    for name, title, left, right, left_case in figures:
-        plot_pair(title, left, right, {**case, **left_case}, case, out_dir / f"{name}_{well}.png")
+    for name, left_title, right_title, left, right, left_case in figures:
+        plot_pair((left_title, right_title), left, right, {**case, **left_case}, case,
+                  out_dir / f"{name}_{well}.png")
 
 
 # Shapes for both sides of the comparisons; length sets P = L / alpha_L.
@@ -85,12 +87,11 @@ def raw_btc(root, well):
     return {"t": t, "y": c / c.max(), "weights": np.ones_like(t), "t_peak": t[np.argmax(c)]}
 
 
-def plot_pair(title, left, right, left_case, right_case, path):
+def plot_pair(titles, left, right, left_case, right_case, path):
     t_line = np.linspace(0.0, 1000.0, 2001)
     with plt.rc_context(m.figure_style()):
         fig, axes = plt.subplots(1, 2, figsize=(13.0, 4.6), sharey=True)
-        for ax, curves, case, side in zip(axes, (left, right), (left_case, right_case),
-                                          ("As in the project description", "As in model.py")):
+        for ax, curves, case, title in zip(axes, (left, right), (left_case, right_case), titles):
             btc = case["btc"]
             ax.plot(btc["t"], btc["y"], "o", color="k", mfc="none", ms=3.0, mew=0.5,
                     label="Measurement")
@@ -107,10 +108,9 @@ def plot_pair(title, left, right, left_case, right_case, path):
             ticks = np.round(np.arange(0.0, 1.01, 0.2), 1)
             ax.set_yticks(ticks, [f"{v:g}" for v in ticks])
             ax.set_xlabel("time (days)")
-            ax.set_title(side, fontsize=11)
+            ax.set_title(title, fontsize=11)
             ax.legend(loc="upper right", fontsize=7)
         axes[0].set_ylabel("$c/c_{max}$")
-        fig.suptitle(title, fontsize=12)
         fig.savefig(path)
         plt.close(fig)
 
