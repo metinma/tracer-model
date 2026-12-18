@@ -17,16 +17,20 @@ def main():
     paths = flow_paths(tracks, fault, inputs["injector"])
     plot_field(tracks, fault, paths, fig_dir / "field.png")
 
-    btcs = {w: prepare_btc(*load_btc(root, w)) for w in inputs["producers"]}
+    records = {w: load_btc(root, w) for w in inputs["producers"]}
+    btcs = {w: prepare_btc(*record) for w, record in records.items()}
     inputs["h_bo_matrix"] = fit_shared_aperture(btcs, paths, inputs)
     fits = {w: fit_well(btc, paths[w]["length"], inputs["table_1"][w], inputs)
             for w, btc in btcs.items()}
     for well, btc in btcs.items():
         plot_fits(btc, fits[well], fig_dir / f"fit_{well}.png")
 
-    sensitivity = sensitivity_analysis(btcs, paths, fits, inputs)
+    sensitivity = sensitivity_analysis(records, paths, fits, inputs)
     plot_permeability(fits, sensitivity, fig_dir / "permeability.png")
-    report = results_report(fits, paths, sensitivity, inputs)
+    plot_sensitivity(sensitivity, fig_dir / "sensitivity.png")
+    outcomes = outcome_rows(fits, paths, sensitivity)
+    (root / "outcomes.csv").write_text("\n".join(",".join(r) for r in outcomes) + "\n")
+    report = results_report(fits, paths, sensitivity, outcomes, inputs)
     (root / "results.txt").write_text(report)
     print(report)
 
@@ -69,14 +73,14 @@ def load_track(root, well):
 
 # Background removed, normalised by the running-median peak,
 # samples weighted by the time interval they cover.
-def prepare_btc(t, c, background_percentile=5.0, window=5):
+def prepare_btc(t, c, background_percentile=5.0, window=5, time_weights=True):
     c = c - np.percentile(c, background_percentile)
     padded = np.pad(c, window // 2, mode="edge")
     smooth = np.median(np.lib.stride_tricks.sliding_window_view(padded, window), axis=1)
     i_peak = np.argmax(smooth)
 
     edges = np.concatenate(([t[0]], (t[1:] + t[:-1]) / 2.0, [t[-1]]))
-    weights = np.diff(edges)
+    weights = np.diff(edges) if time_weights else np.ones_like(t)
     return {"t": t, "y": c / smooth[i_peak], "weights": weights / weights.mean(),
             "t_peak": t[i_peak]}
 
@@ -184,6 +188,7 @@ def build_models(inputs, length, t_end, t_peak):
             "shape": lambda t, t_c: sauty_uniform(t, t_c, P),
             "grids": [travel],
             "dispersivity": lambda t_c: alpha_L,
+            "alpha_T": inputs["alpha_T"], "aperture": None, "porosity": None,
             "uncertain": ("alpha_L",),
             "style": {"ls": "--"}},
         "Single fracture - Bullivant & Sul.(1989)": {
@@ -191,6 +196,7 @@ def build_models(inputs, length, t_end, t_peak):
             "shape": lambda t, t_m: bullivant_single_fracture(t, t_m, pe_single(t_m)),
             "grids": [travel],
             "dispersivity": lambda t_m: length / pe_single(t_m),
+            "alpha_T": None, "aperture": inputs["h_single"], "porosity": None,
             "uncertain": ("alpha_L", "h_single"),
             "style": {"ls": "-."}},
         "Fracture-matrix - Bullivant & Sul. (1989)": {
@@ -198,6 +204,7 @@ def build_models(inputs, length, t_end, t_peak):
             "shape": lambda t, t_b: houseworth(t, t_b, w_matrix(inputs["h_bo_matrix"], t_b)),
             "grids": [before_peak],
             "dispersivity": None,
+            "alpha_T": None, "aperture": inputs["h_bo_matrix"], "porosity": phi_m,
             "uncertain": ("h_bo_matrix", "phi_m", "D_m"),
             "style": {"ls": ":"}},
         "Fracture-matrix - Houseworth et al. (2013)": {
@@ -205,6 +212,7 @@ def build_models(inputs, length, t_end, t_peak):
             "shape": lambda t, t_b, k: houseworth(t, t_b, w_matrix(inputs["h_houseworth"], t_b), k),
             "grids": [before_peak, cross_flow],
             "dispersivity": None,
+            "alpha_T": None, "aperture": inputs["h_houseworth"], "porosity": phi_m,
             "uncertain": ("h_houseworth", "phi_m", "D_m"),
             "style": {"ls": "-", "marker": "x", "markevery": 50, "ms": 4}},
     }
@@ -295,42 +303,71 @@ def permeability(v, dz, dP, mu):
     return mu * (v / 86400.0) * dz / (dP * 1e6)
 
 
-# k / k0 when each uncertain input is scaled; k is proportional to mu, so mu is left out.
-def sensitivity_analysis(btcs, paths, fits, inputs, factors=(0.5, 2.0)):
+# k / k0 per model, case and well. Viscosity needs no refit: k is proportional to it.
+def sensitivity_analysis(records, paths, fits, inputs, viscosities=(1.4e-4, 2.8e-4)):
+    symbols = {"alpha_L": "α_L", "h_single": "h", "h_bo_matrix": "h", "h_houseworth": "h",
+               "phi_m": "φ_m", "D_0": "D_0", "D_m": "D_m"}
+    mu_label = f"μ {viscosities[0] * 1e4:g}–{viscosities[1] * 1e4:g}×$10^{{-4}}$ Pa·s"
     result = {}
-    for well, btc in btcs.items():
+    for well, (t, c) in records.items():
         length, row = paths[well]["length"], inputs["table_1"][well]
+        btc = prepare_btc(t, c)
+        data_cases = [prepare_btc(t, c, background_percentile=0.0),
+                      prepare_btc(t, c, background_percentile=10.0),
+                      prepare_btc(t, c, time_weights=False)]
         for name, fit in fits[well].items():
-            for key in fit["model"]["uncertain"]:
-                for factor in factors:
-                    changed = {**inputs, key: inputs[key] * factor}
-                    model = build_models(changed, length, btc["t"][-1], btc["t_peak"])[name]
-                    k = fit_and_derive(model, btc, length, row, changed)["k"]
-                    ratios = result.setdefault(name, {}).setdefault(key, {}).setdefault(factor, {})
-                    ratios[well] = k / fit["k"]
+            cases = [("L ±20%", inputs, length * f, btc) for f in (0.8, 1.2)]
+            cases += [("background / weighting", inputs, length, b) for b in data_cases]
+            cases += [(f"{symbols[key]} ×0.5 / ×2", {**inputs, key: inputs[key] * f}, length, btc)
+                      for key in fit["model"]["uncertain"] for f in (0.5, 2.0)]
+            by_case = result.setdefault(name, {})
+            for label, changed, L, b in cases:
+                model = build_models(changed, L, b["t"][-1], b["t_peak"])[name]
+                k = fit_and_derive(model, b, L, row, changed)["k"]
+                by_case.setdefault(label, {}).setdefault(well, []).append(k / fit["k"])
+            by_case.setdefault(mu_label, {})[well] = [mu / inputs["mu"] for mu in viscosities]
     return result
 
 
 # ---------------------------------------------------------------- report
 
-def results_report(fits, paths, sensitivity, inputs):
+# Final outcomes asked for in the project description, one row per well and model.
+def outcome_rows(fits, paths, sensitivity):
+    md = 9.869233e-16      # 1 mD in m2
+    header = ["Well", "Model", "Azimuth (deg)", "Plunge (deg)", "v (m/d)", "v 95% (m/d)",
+              "alpha_L (m)", "alpha_T (m)", "phi_m", "h model (mm)", "k (mD)", "k 95% (mD)",
+              "k sensitivity (mD)", "k/k_min", "h cubic law (um)", "RMSE"]
+    rows = [header]
+    for well, well_fits in fits.items():
+        path = paths[well]
+        for name, f in well_fits.items():
+            model, e = f["model"], 1.96 * f["rel_error"]
+            ratios = [r for by_well in sensitivity[name].values() for r in by_well[well]]
+            k_min = min(fits[w][name]["k"] for w in fits)
+            rows.append([
+                well.upper(), model["short"], f"{path['azimuth']:.0f}", f"{path['plunge']:.0f}",
+                f"{f['v']:.2f}", f"{f['v'] * (1 - e):.2f}-{f['v'] * (1 + e):.2f}",
+                "-" if f["alpha"] is None else f"{f['alpha']:.0f}",
+                "-" if model["alpha_T"] is None else f"{model['alpha_T']:.0f}",
+                "-" if model["porosity"] is None else f"{model['porosity']:g}",
+                "-" if model["aperture"] is None else f"{model['aperture'] * 1e3:.3g}",
+                f"{f['k'] / md:.0f}", f"{f['k'] * (1 - e) / md:.0f}-{f['k'] * (1 + e) / md:.0f}",
+                f"{f['k'] * min(*ratios, 1.0) / md:.0f}-{f['k'] * max(*ratios, 1.0) / md:.0f}",
+                f"{f['k'] / k_min:.1f}", f"{f['h_cubic'] * 1e6:.1f}", f"{f['rmse']:.3f}"])
+    return rows
+
+
+def results_report(fits, paths, sensitivity, outcomes, inputs):
     md = 9.869233e-16      # 1 mD in m2
     names = list(next(iter(fits.values())))
     short = {name: fits[inputs["producers"][0]][name]["model"]["short"] for name in names}
 
     rows = []
     for well, well_fits in fits.items():
-        path = paths[well]
         for name, f in well_fits.items():
-            k_low, k_high = f["k"] * (1 - 1.96 * f["rel_error"]), f["k"] * (1 + 1.96 * f["rel_error"])
-            rows.append([well.upper(), short[name], f"{path['length']:.0f}",
-                         f"{path['azimuth']:.0f}/{path['plunge']:.0f}", f"{f['theta'][0]:.1f}",
-                         f"{f['v']:.2f}", "-" if f["alpha"] is None else f"{f['alpha']:.3g}",
-                         f"{f['A']:.2f}", f"{f['k'] / md:.0f}", f"{k_low / md:.0f}-{k_high / md:.0f}",
-                         f"{f['h_cubic'] * 1e6:.1f}", f"{f['rmse']:.3f}", f"{f['aic']:.0f}"])
-    fit_table = text_table(
-        ["Well", "Model", "L (m)", "Az/plunge", "t (d)", "v (m/d)", "aL (m)", "A",
-         "k (mD)", "k 95% (mD)", "h_cubic (um)", "RMSE", "AIC"], rows)
+            rows.append([well.upper(), short[name], f"{paths[well]['length']:.0f}",
+                         f"{f['theta'][0]:.1f}", f"{f['A']:.2f}", f"{f['rmse']:.3f}", f"{f['aic']:.0f}"])
+    fit_table = text_table(["Well", "Model", "L (m)", "t (d)", "A", "RMSE", "AIC"], rows)
 
     rows = []
     for name in names:
@@ -346,26 +383,28 @@ def results_report(fits, paths, sensitivity, inputs):
         ["Model", "mean RMSE", "best AIC", "max SE t (%)", "k geomean (mD)", "k_max/k_min"], rows)
 
     rows = []
-    for name, by_input in sensitivity.items():
-        for key, by_factor in by_input.items():
-            ranges = [f"{min(r.values()):.2f}-{max(r.values()):.2f}" for r in by_factor.values()]
-            rows.append([short[name], key, *ranges])
-    factors = next(iter(next(iter(sensitivity.values())).values()))
-    sens_table = text_table(["Model", "Input", *[f"k/k0, input x{f:g}" for f in factors]], rows)
+    for name, by_case in sensitivity.items():
+        for label, by_well in by_case.items():
+            ratios = [r for values in by_well.values() for r in values]
+            rows.append([short[name], label.replace("$10^{-4}$", "10^-4"),
+                         f"{min(ratios):.2f}", f"{max(ratios):.2f}"])
+    sens_table = text_table(["Model", "Change", "k/k0 min", "k/k0 max"], rows)
 
     spread = max_angle([paths[w]["direction"] for w in inputs["producers"]])
     return "\n".join([
-        "Fits per well (L: A1-producer distance in the fault; t: fitted travel time;",
-        "aL: Table 2 for Sauty and B&O single fracture (plus Taylor dispersion);",
-        f"B&O fracture-matrix aperture fitted over all wells: {inputs['h_bo_matrix'] * 1e3:.3f} mm;",
-        "k: Darcy with Table 1, 95% range from the fit; h_cubic = sqrt(12 k))",
+        "Final outcomes (also in outcomes.csv). Direction: A1 to producer in the fault.",
+        "alpha_L, alpha_T, phi_m: Table 2 (alpha_L for B&O single fracture includes Taylor dispersion);",
+        f"h model: Table 2, except B&O fracture-matrix ({inputs['h_bo_matrix'] * 1e3:.3f} mm, all wells);",
+        "k: Darcy with Table 1; 95% from the fit; sensitivity: range over all changes below;",
+        "k/k_min: anisotropy ratio against the slowest direction; h cubic law = sqrt(12 k)",
+        text_table(outcomes[0], outcomes[1:]),
+        "Fit details (L: A1-producer distance in the fault; t: fitted travel time; A: amplitude)",
         fit_table,
-        "Model comparison (best AIC: wells where the model has the lowest AIC;",
-        "k_max/k_min: spread between flow directions, the anisotropy ratio)",
+        "Model comparison (best AIC: wells where the model has the lowest AIC)",
         model_table,
         f"The A1-producer directions span {spread:.0f} deg, too narrow to resolve a permeability tensor.",
         "",
-        "Sensitivity: range of k / k0 over the five wells when one input is scaled (k is proportional to mu)",
+        "Sensitivity: k / k0 over the five wells",
         sens_table,
     ])
 
@@ -435,8 +474,8 @@ def plot_permeability(fits, sensitivity, path):
         for j, (name, marker) in enumerate(zip(names, "osvx")):
             x = np.arange(len(wells)) + (j - (len(names) - 1) / 2) * 0.1
             k = np.array([fits[w][name]["k"] for w in wells]) / 9.869233e-16
-            ratios = np.array([[r[w] for by_factor in sensitivity[name].values()
-                                for r in by_factor.values()] for w in wells])
+            ratios = np.array([[r for by_well in sensitivity[name].values() for r in by_well[w]]
+                               for w in wells])
             low = k * np.minimum(ratios.min(axis=1), 1.0)
             high = k * np.maximum(ratios.max(axis=1), 1.0)
             ax.errorbar(x, k, yerr=[k - low, high - k], fmt=marker, color="k", mfc="none",
@@ -445,6 +484,35 @@ def plot_permeability(fits, sensitivity, path):
         ax.set_xticks(range(len(wells)), [f"A1-{w.upper()}" for w in wells])
         ax.set_ylabel("effective permeability (mD)")
         ax.legend(loc="upper left", fontsize=8)
+        fig.savefig(path)
+        plt.close(fig)
+
+
+# Tornado chart per model: range of k / k0 over the wells for each change.
+def plot_sensitivity(sensitivity, path):
+    ticks = [0.5, 0.7, 1.0, 1.4, 2.0]
+    with plt.rc_context(figure_style()):
+        fig, axes = plt.subplots(2, 2, figsize=(10.0, 6.0), sharex=True,
+                                 gridspec_kw={"wspace": 0.6, "hspace": 0.3})
+        for ax, (name, by_case) in zip(axes.flat, sensitivity.items()):
+            spans = {}
+            for label, by_well in by_case.items():
+                ratios = [r for values in by_well.values() for r in values]
+                spans[label] = (min(*ratios, 1.0), max(*ratios, 1.0))
+            order = sorted(spans, key=lambda label: spans[label][1] / spans[label][0])
+            for y, label in enumerate(order):
+                low, high = spans[label]
+                ax.barh(y, high - low, left=low, height=0.6, color="0.75", edgecolor="k", lw=0.6)
+            ax.axvline(1.0, color="k", lw=0.8)
+            ax.set_xscale("log")
+            ax.set_xlim(0.45, 2.2)
+            ax.set_xticks(ticks, [f"{v:g}" for v in ticks])
+            ax.minorticks_off()
+            ax.set_yticks(range(len(order)), order, fontsize=8)
+            ax.grid(axis="y", visible=False)
+            ax.set_title(name, fontsize=10)
+        for ax in axes[-1]:
+            ax.set_xlabel("$k/k_0$ (range over the five wells)")
         fig.savefig(path)
         plt.close(fig)
 
