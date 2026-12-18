@@ -18,6 +18,7 @@ def main():
     plot_field(tracks, fault, paths, fig_dir / "field.png")
 
     btcs = {w: prepare_btc(*load_btc(root, w)) for w in inputs["producers"]}
+    inputs["h_bo_matrix"] = fit_shared_aperture(btcs, paths, inputs)
     fits = {w: fit_well(btc, paths[w]["length"], inputs["table_1"][w], inputs)
             for w, btc in btcs.items()}
     for well, btc in btcs.items():
@@ -42,7 +43,7 @@ def project_inputs():
         "alpha_L": 150.0,           # Sauty, longitudinal dispersivity [m]
         "alpha_T": 0.2 * 150.0,     # Sauty, transverse dispersivity [m]
         "h_single": 3e-3,           # B&O single fracture, aperture [m]
-        "h_bo_matrix": 3e-3,        # B&O fracture-matrix, aperture [m]
+        "h_bo_matrix": 3e-3,        # B&O fracture-matrix, aperture [m]; replaced by fit_shared_aperture
         "phi_m": 0.005,             # B&O fracture-matrix, matrix porosity (also used for Houseworth)
         "h_houseworth": 2e-4,       # Houseworth, aperture [m]
         # Assumed, not in the description.
@@ -168,9 +169,10 @@ def build_models(inputs, length, t_end, t_peak):
     before_peak = np.geomspace(1.0, t_peak, 300)
     cross_flow = np.concatenate(([0.0], np.geomspace(1e-3, 1e2, 40)))
 
-    # B&O Eq. 4, Taylor dispersion.
+    # B&O Eq. 4 (Taylor) plus mechanical dispersion alpha_L u.
     def pe_single(t_m):
-        return 210.0 * D_0 * t_m / inputs["h_single"] ** 2
+        u = length / t_m
+        return length / (alpha_L + u * inputs["h_single"] ** 2 / (210.0 * D_0))
 
     # B&O Eqs. 13-14 (bulk matrix diffusivity phi_m D_m).
     def w_matrix(h, t_b):
@@ -189,7 +191,7 @@ def build_models(inputs, length, t_end, t_peak):
             "shape": lambda t, t_m: bullivant_single_fracture(t, t_m, pe_single(t_m)),
             "grids": [travel],
             "dispersivity": lambda t_m: length / pe_single(t_m),
-            "uncertain": ("h_single", "D_0"),
+            "uncertain": ("alpha_L", "h_single"),
             "style": {"ls": "-."}},
         "Fracture-matrix - Bullivant & Sul. (1989)": {
             "short": "B&O fracture-matrix",
@@ -251,7 +253,27 @@ def fit_model(shape, grids, btc, refinements=4, points=21, max_amplitude=3.0):
     errors = np.sqrt(np.abs(np.diag(np.linalg.pinv(J.T @ J))) * s2)
     rmse = np.sqrt(np.mean((A * shape(t, *theta) - y) ** 2))
     aic = len(t) * np.log(cost / len(t)) + 2 * len(params)
-    return {"theta": np.array(theta), "A": A, "errors": errors, "rmse": rmse, "aic": aic}
+    return {"theta": np.array(theta), "A": A, "errors": errors, "rmse": rmse, "aic": aic,
+            "mse": cost / len(t)}
+
+
+# One B&O fracture-matrix aperture [m] for the whole fault, fitted over all wells.
+def fit_shared_aperture(btcs, paths, inputs, rounds=3):
+    name = "Fracture-matrix - Bullivant & Sul. (1989)"
+
+    def total_mse(h):
+        changed = {**inputs, "h_bo_matrix": h}
+        total = 0.0
+        for well, btc in btcs.items():
+            model = build_models(changed, paths[well]["length"], btc["t"][-1], btc["t_peak"])[name]
+            total += fit_model(model["shape"], model["grids"], btc)["mse"]
+        return total
+
+    grid = np.geomspace(1e-5, 3e-3, 31)
+    for _ in range(rounds):
+        h = min(grid, key=total_mse)
+        grid = refine(grid, h, 11)
+    return h
 
 
 def refine(grid, value, points):
@@ -334,7 +356,8 @@ def results_report(fits, paths, sensitivity, inputs):
     spread = max_angle([paths[w]["direction"] for w in inputs["producers"]])
     return "\n".join([
         "Fits per well (L: A1-producer distance in the fault; t: fitted travel time;",
-        "aL: Table 2 for Sauty, implied by Taylor dispersion for B&O single fracture;",
+        "aL: Table 2 for Sauty and B&O single fracture (plus Taylor dispersion);",
+        f"B&O fracture-matrix aperture fitted over all wells: {inputs['h_bo_matrix'] * 1e3:.3f} mm;",
         "k: Darcy with Table 1, 95% range from the fit; h_cubic = sqrt(12 k))",
         fit_table,
         "Model comparison (best AIC: wells where the model has the lowest AIC;",
