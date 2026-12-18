@@ -161,6 +161,7 @@ def houseworth(t, t_b, w, k=0.0):
 
 
 # Table 2 values fixed; theta[0] of each shape is the travel time [days].
+# style None: left out of the figures, as in Figure 1.
 def build_models(inputs, length, t_end, t_peak):
     alpha_L, D_0, D_m, phi_m = (inputs[k] for k in ("alpha_L", "D_0", "D_m", "phi_m"))
     P = length / alpha_L
@@ -183,7 +184,7 @@ def build_models(inputs, length, t_end, t_peak):
             "grids": [travel],
             "dispersivity": lambda t_c: alpha_L,
             "uncertain": ("alpha_L",),
-            "style": {"ls": "-"}},
+            "style": None},
         "Uniform porous - Sauty (1980)": {
             "short": "Sauty uniform",
             "shape": lambda t, t_c: sauty_uniform(t, t_c, P),
@@ -394,16 +395,12 @@ def plot_fits(btc, fits, path):
     t_line = np.linspace(0.0, 1000.0, 2001)
     with plt.rc_context(figure_style()):
         fig, ax = plt.subplots(figsize=(6.5, 4.0))
-        names = list(fits)
-        first = fits[names[0]]
-        ax.plot(t_line, first["A"] * first["model"]["shape"](t_line, *first["theta"]),
-                color="k", label=names[0], **first["model"]["style"])
         ax.plot(btc["t"], btc["y"], "o", color="k", mfc="none", ms=3.5, mew=0.6,
                 label="Measurement")
-        for name in names[1:]:
-            f = fits[name]
-            ax.plot(t_line, f["A"] * f["model"]["shape"](t_line, *f["theta"]),
-                    color="k", label=name, **f["model"]["style"])
+        for name, f in fits.items():
+            if f["model"]["style"] is not None:
+                ax.plot(t_line, f["A"] * f["model"]["shape"](t_line, *f["theta"]),
+                        color="k", label=name, **f["model"]["style"])
         ax.set_xlim(0.0, 1000.0)
         ax.set_ylim(0.0, 1.1)
         ticks = np.round(np.arange(0.0, 1.01, 0.2), 1)
@@ -418,7 +415,7 @@ def plot_fits(btc, fits, path):
 # Error bars: sensitivity range.
 def plot_permeability(fits, sensitivity, path):
     wells = list(fits)
-    names = list(fits[wells[0]])
+    names = [n for n, f in fits[wells[0]].items() if f["model"]["style"] is not None]
     with plt.rc_context(figure_style()):
         fig, ax = plt.subplots(figsize=(6.5, 4.0))
         for j, (name, marker) in enumerate(zip(names, "os^vx")):
