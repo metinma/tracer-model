@@ -230,13 +230,13 @@ def fit_and_derive(model, btc, length, table_1_row, inputs):
 
 # Weighted least squares; A solved exactly, theta on a refined grid,
 # standard errors from s^2 (J^T J)^-1.
-def fit_model(shape, grids, btc, refinements=4, points=21, max_amplitude=3.0):
+def fit_model(shape, grids, btc, refinements=4, points=21, amplitude_range=(0.0, 3.0)):
     t, y, weights = btc["t"], btc["y"], btc["weights"]
 
     def best_amplitude(theta):
         f = shape(t, *theta)
         A = np.sum(weights * f * y) / max(np.sum(weights * f * f), 1e-300)
-        A = min(max(A, 0.0), max_amplitude)
+        A = min(max(A, amplitude_range[0]), amplitude_range[1])
         return A, np.sum(weights * (A * f - y) ** 2)
 
     for _ in range(refinements + 1):
