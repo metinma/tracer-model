@@ -16,65 +16,56 @@ def main(well="b"):
 
     tracks = {w: m.load_track(root, w) for w in (inputs["injector"], *inputs["producers"])}
     fault = np.loadtxt(root / "coordinates" / "fault.txt", skiprows=1)
-    paths = m.flow_paths(tracks, fault, inputs["injector"])
-    btcs = {w: m.prepare_btc(*m.load_btc(root, w)) for w in inputs["producers"]}
-    h_shared = m.fit_shared_aperture(btcs, paths, inputs)
-
-    btc = btcs[well]
-    case = {"btc": btc, "length": paths[well]["length"], "table_1": inputs["table_1"][well],
-            "mu": inputs["mu"]}
-    curves = model_curves(inputs, case["length"], btc, h_shared)
-    raw = raw_btc(root, well)
+    path = m.flow_paths(tracks, fault, inputs["injector"])[well]
+    btc = m.prepare_btc(*m.load_btc(root, well))
+    case = {"btc": btc, "path": path, "table_1": inputs["table_1"][well], "mu": inputs["mu"]}
+    curves = model_curves(inputs, path, btc)
     dz = inputs["table_1"][well][0]
-    dz_curves = model_curves(inputs, dz, btc, h_shared)
+    dz_path = m.scaled(path, dz / path["length"])
+    dz_curves = model_curves(inputs, dz_path, btc)
     four = ["sauty", "single", "matrix", "houseworth"]
 
     figures = [
         ("01_sauty_radial_flow", "With Sauty radial flow (Eq. 23)", "Without Sauty radial flow",
          [curves[n] for n in ["radial", *four]], [curves[n] for n in four], {}),
-        ("02_fracture_matrix_aperture", "B&O fracture-matrix, h = 3 mm (Table 2)",
-         f"B&O fracture-matrix, h = {h_shared * 1e3:.3f} mm (fitted, all wells)",
-         [curves["matrix_table_2"]], [curves["matrix"]], {}),
-        ("03_single_fracture_dispersion", "B&O single fracture, Taylor dispersion only",
+        ("02_single_fracture_dispersion", "B&O single fracture, Taylor dispersion only",
          "B&O single fracture, Taylor + alpha_L = 150 m",
          [curves["single_taylor"]], [curves["single"]], {}),
-        ("04_path_length", f"Path length = Table 1 dz = {dz:.0f} m",
-         f"Path length = fault distance L = {case['length']:.0f} m",
-         [dz_curves[n] for n in four], [curves[n] for n in four], {"length": dz}),
-        ("05_fitted_dispersivity", "Sauty, alpha_L fitted", "Sauty, alpha_L = 150 m (Table 2)",
+        ("03_path_length", f"Path length = Table 1 dz = {dz:.0f} m",
+         f"Path length = fault distance L = {path['length']:.0f} m",
+         [dz_curves[n] for n in four], [curves[n] for n in four], {"path": dz_path}),
+        ("04_fitted_dispersivity", "Sauty, alpha_L fitted", "Sauty, alpha_L = 150 m (Table 2)",
          [curves["sauty_free"]], [curves["sauty"]], {}),
-        ("06_amplitude", "Amplitude A = 1", "Amplitude A fitted",
-         [{**curves[n], "amplitude_range": (1.0, 1.0)} for n in four], [curves[n] for n in four],
-         {}),
-        ("07_data_cleaning", "Raw data, equal weights",
+        ("05_data_cleaning", "Raw data, equal weights",
          "Zeros dropped, background removed, time weights",
-         [curves[n] for n in four], [curves[n] for n in four], {"btc": raw}),
+         [curves[n] for n in four], [curves[n] for n in four], {"btc": raw_btc(root, well)}),
     ]
     for name, left_title, right_title, left, right, left_case in figures:
         plot_pair((left_title, right_title), left, right, {**case, **left_case}, case,
                   out_dir / f"{name}_{well}.png")
 
 
-# Shapes for both sides of the comparisons; length sets P = L / alpha_L.
-def model_curves(inputs, length, btc, h_shared):
-    models = m.build_models({**inputs, "h_bo_matrix": h_shared}, length, btc["t"][-1], btc["t_peak"])
-    table_2 = m.build_models(inputs, length, btc["t"][-1], btc["t_peak"])
+# Shapes for both sides of the comparisons.
+def model_curves(inputs, path, btc):
+    models = m.build_models(inputs, path, btc["t"][-1], btc["t_peak"])
     names = dict(zip(["sauty", "single", "matrix", "houseworth"], models))
     curves = {key: {"label": name, **models[name]} for key, name in names.items()}
     alpha_L, D_0, h = inputs["alpha_L"], inputs["D_0"], inputs["h_single"]
-    travel = curves["sauty"]["grids"][0]
+    length = path["length"]
+    dx, dy = np.abs(path["vector"][:2])
+    travel = curves["sauty"]["priors"][0]
     curves["radial"] = {"label": "Eq. 23 - radial flow, Sauty (1980)", "style": {"ls": "-", "lw": 1.6},
                         "shape": lambda t, t_c: m.bullivant_single_fracture(t, t_c, length / alpha_L),
-                        "grids": [travel]}
-    curves["matrix_table_2"] = {**curves["matrix"], **table_2[names["matrix"]],
-                                "label": names["matrix"]}
+                        "priors": [travel]}
     curves["single_taylor"] = {
         **curves["single"],
         "shape": lambda t, t_m: m.bullivant_single_fracture(t, t_m, 210.0 * D_0 * t_m / h**2)}
+    # alpha_T = 0.2 alpha_L as in Table 2.
     curves["sauty_free"] = {
         **curves["sauty"],
-        "shape": lambda t, t_c, a_L: m.sauty_uniform(t, t_c, length / a_L),
-        "grids": [travel, np.geomspace(1.0, 5000.0, 60)],
+        "shape": lambda t, t_c, a_L: m.sauty_uniform(
+            length / t_c * t / a_L, np.sqrt(dx**2 / a_L**2 + dy**2 / (0.2 * a_L**2))),
+        "priors": [travel, (1.0, alpha_L, 2000.0)],
         "note": lambda theta: f", alpha_L {theta[1]:.0f} m"}
     return curves
 
@@ -96,11 +87,10 @@ def plot_pair(titles, left, right, left_case, right_case, path):
             ax.plot(btc["t"], btc["y"], "o", color="k", mfc="none", ms=3.0, mew=0.5,
                     label="Measurement")
             for curve in curves:
-                fit = m.fit_model(curve["shape"], curve["grids"], btc,
-                                  amplitude_range=curve.get("amplitude_range", (0.0, 3.0)))
-                k = m.permeability(case["length"] / fit["theta"][0], *case["table_1"], case["mu"])
+                fit = m.fit_model(curve["shape"], curve["priors"], btc)
+                k = m.permeability(case["path"]["length"] / fit["theta"][0], *case["table_1"], case["mu"])
                 note = curve["note"](fit["theta"]) if "note" in curve else ""
-                ax.plot(t_line, fit["A"] * curve["shape"](t_line, *fit["theta"]), color="k",
+                ax.plot(t_line, curve["shape"](t_line, *fit["theta"]), color="k",
                         label=f"{curve['label']}\nRMSE {fit['rmse']:.3f}, k {k / 9.869233e-16:.0f} mD{note}",
                         **curve["style"])
             ax.set_xlim(0.0, 1000.0)

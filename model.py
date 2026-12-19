@@ -1,5 +1,4 @@
 # Analytical tracer models fitted to the A1 tracer test (PETE 490). Needs numpy and matplotlib.
-import itertools
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -19,8 +18,7 @@ def main():
 
     records = {w: load_btc(root, w) for w in inputs["producers"]}
     btcs = {w: prepare_btc(*record) for w, record in records.items()}
-    inputs["h_bo_matrix"] = fit_shared_aperture(btcs, paths, inputs)
-    fits = {w: fit_well(btc, paths[w]["length"], inputs["table_1"][w], inputs)
+    fits = {w: fit_well(btc, paths[w], inputs["table_1"][w], inputs)
             for w, btc in btcs.items()}
     for well, btc in btcs.items():
         plot_fits(btc, fits[well], fig_dir / f"fit_{well}.png")
@@ -47,7 +45,7 @@ def project_inputs():
         "alpha_L": 150.0,           # Sauty, longitudinal dispersivity [m]
         "alpha_T": 0.2 * 150.0,     # Sauty, transverse dispersivity [m]
         "h_single": 3e-3,           # B&O single fracture, aperture [m]
-        "h_bo_matrix": 3e-3,        # B&O fracture-matrix, aperture [m]; replaced by fit_shared_aperture
+        "h_bo_matrix": 3e-3,        # B&O fracture-matrix, aperture [m]
         "phi_m": 0.005,             # B&O fracture-matrix, matrix porosity (also used for Houseworth)
         "h_houseworth": 2e-4,       # Houseworth, aperture [m]
         # Assumed, not in the description.
@@ -97,7 +95,7 @@ def flow_paths(tracks, fault, injector):
         vector = point - points[injector]
         length = np.linalg.norm(vector)
         x, y, z = vector / length
-        paths[well] = {"length": length, "direction": vector / length, "point": point,
+        paths[well] = {"length": length, "vector": vector, "direction": vector / length, "point": point,
                        "azimuth": np.degrees(np.arctan2(x, y)) % 360.0,
                        "plunge": np.degrees(np.arcsin(-z))}
     paths[injector] = {"point": points[injector]}
@@ -128,20 +126,18 @@ def fault_crossing(track, fault, step=2.0, neighbours=4, max_gap=75.0):
 
 
 # ---------------------------------------------------------------- analytical models
-# Each returns C/C_max, scaled so that its peak is 1.
+# Each returns C/C_max, scaled so that its peak is 1. Times broadcast over parameter arrays.
 
 def peak_scaled(log_shape, x, x_peak):
     return np.exp(log_shape(np.maximum(x, 1e-12)) - log_shape(x_peak))
 
 
-# Sauty (1980) Eqs. 39-42, 2-D uniform flow; P = L / alpha_L, y_R = 0 on the flow axis.
-def sauty_uniform(t, t_c, P, y_R=0.0):
-    a2 = P**2 + y_R**2                                      # Eq. 33
+# Sauty (1980) Eqs. 39-41 (Erol et al. 2022 Eqs. 25-26); t_R = u t / alpha_L.
+def sauty_uniform(t_R, a):
+    def log_shape(x):
+        return -np.log(x) - (a**2 + x**2) / (4.0 * x)
 
-    def log_shape(x):                                       # Eq. 39
-        return -np.log(x) - (a2 + x**2) / (4.0 * x)
-
-    return peak_scaled(log_shape, P * t / t_c, np.sqrt(a2 + 4.0) - 2.0)   # Eqs. 32, 41
+    return peak_scaled(log_shape, t_R, np.sqrt(a**2 + 4.0) - 2.0)
 
 
 # Bullivant & O'Sullivan (1989) Eqs. 8-9, single fracture.
@@ -153,7 +149,7 @@ def bullivant_single_fracture(t, t_m, Pe):
 
 
 # Houseworth et al. (2013) Eq. 57 with the source in the fracture;
-# k = 0 gives Bullivant & O'Sullivan (1989) Eq. 17.
+# k = 0 gives Bullivant & O'Sullivan (1989) Eq. 17 (Erol et al. 2022 Eq. 29).
 def houseworth(t, t_b, w, k=0.0):
     s = t - t_b
     after = s > 0.0
@@ -165,52 +161,54 @@ def houseworth(t, t_b, w, k=0.0):
     return np.where(after, peak_scaled(log_shape, np.where(after, s, 1.0), s_peak), 0.0)
 
 
-# Table 2 values fixed; theta[0] of each shape is the travel time [days].
-def build_models(inputs, length, t_end, t_peak):
-    alpha_L, D_0, D_m, phi_m = (inputs[k] for k in ("alpha_L", "D_0", "D_m", "phi_m"))
-    P = length / alpha_L
-    travel = np.geomspace(1.0, 10.0 * t_end, 300)
-    before_peak = np.geomspace(1.0, t_peak, 300)
-    cross_flow = np.concatenate(([0.0], np.geomspace(1e-3, 1e2, 40)))
+# Table 2 values fixed. theta[0] of each shape is the travel time [days] over the path length;
+# priors are triangular (lower, mode, upper).
+def build_models(inputs, path, t_end, t_peak):
+    alpha_L, alpha_T, D_0, D_m, phi_m = (
+        inputs[k] for k in ("alpha_L", "alpha_T", "D_0", "D_m", "phi_m"))
+    length = path["length"]
+    dx, dy = np.abs(path["vector"][:2])
+    a = np.sqrt(dx**2 / alpha_L**2 + dy**2 / (alpha_L * alpha_T))
+    travel = (1.0, t_peak, 10.0 * t_end)
+    before_peak = (1.0, 0.5 * t_peak, t_peak)
 
     # B&O Eq. 4 (Taylor) plus mechanical dispersion alpha_L u.
     def pe_single(t_m):
         u = length / t_m
         return length / (alpha_L + u * inputs["h_single"] ** 2 / (210.0 * D_0))
 
-    # B&O Eqs. 13-14 (bulk matrix diffusivity phi_m D_m).
-    def w_matrix(h, t_b):
-        return h**2 / (t_b * D_m * phi_m**2)
-
     return {
         "Uniform porous - Sauty (1980)": {
             "short": "Sauty uniform",
-            "shape": lambda t, t_c: sauty_uniform(t, t_c, P),
-            "grids": [travel],
+            "shape": lambda t, t_c: sauty_uniform(length / t_c * t / alpha_L, a),
+            "priors": [travel],
             "dispersivity": lambda t_c: alpha_L,
-            "alpha_T": inputs["alpha_T"], "aperture": None, "porosity": None,
-            "uncertain": ("alpha_L",),
+            "alpha_T": alpha_T, "aperture": None, "porosity": None,
+            "uncertain": ("alpha_L", "alpha_T"),
             "style": {"ls": "--"}},
         "Single fracture - Bullivant & Sul.(1989)": {
             "short": "B&O single fracture",
             "shape": lambda t, t_m: bullivant_single_fracture(t, t_m, pe_single(t_m)),
-            "grids": [travel],
+            "priors": [travel],
             "dispersivity": lambda t_m: length / pe_single(t_m),
             "alpha_T": None, "aperture": inputs["h_single"], "porosity": None,
             "uncertain": ("alpha_L", "h_single"),
             "style": {"ls": "-."}},
         "Fracture-matrix - Bullivant & Sul. (1989)": {
             "short": "B&O fracture-matrix",
-            "shape": lambda t, t_b: houseworth(t, t_b, w_matrix(inputs["h_bo_matrix"], t_b)),
-            "grids": [before_peak],
+            # Erol et al. (2022) Eq. 29: w = u h^2 / (L D_0 phi_m).
+            "shape": lambda t, t_b: houseworth(t, t_b, inputs["h_bo_matrix"] ** 2 / (t_b * D_0 * phi_m)),
+            "priors": [before_peak],
             "dispersivity": None,
             "alpha_T": None, "aperture": inputs["h_bo_matrix"], "porosity": phi_m,
-            "uncertain": ("h_bo_matrix", "phi_m", "D_m"),
+            "uncertain": ("h_bo_matrix", "phi_m", "D_0"),
             "style": {"ls": ":"}},
         "Fracture-matrix - Houseworth et al. (2013)": {
             "short": "Houseworth",
-            "shape": lambda t, t_b, k: houseworth(t, t_b, w_matrix(inputs["h_houseworth"], t_b), k),
-            "grids": [before_peak, cross_flow],
+            # B&O Eqs. 13-14 group with the bulk matrix diffusivity phi_m D_m.
+            "shape": lambda t, t_b, k: houseworth(
+                t, t_b, inputs["h_houseworth"] ** 2 / (t_b * D_m * phi_m**2), k),
+            "priors": [before_peak, (0.0, 0.0, 1.0)],
             "dispersivity": None,
             "alpha_T": None, "aperture": inputs["h_houseworth"], "porosity": phi_m,
             "uncertain": ("h_houseworth", "phi_m", "D_m"),
@@ -220,82 +218,39 @@ def build_models(inputs, length, t_end, t_peak):
 
 # ---------------------------------------------------------------- fitting
 
-def fit_well(btc, length, table_1_row, inputs):
-    models = build_models(inputs, length, btc["t"][-1], btc["t_peak"])
-    return {name: fit_and_derive(model, btc, length, table_1_row, inputs)
+def fit_well(btc, path, table_1_row, inputs):
+    models = build_models(inputs, path, btc["t"][-1], btc["t_peak"])
+    return {name: fit_and_derive(model, btc, path, table_1_row, inputs)
             for name, model in models.items()}
 
 
-def fit_and_derive(model, btc, length, table_1_row, inputs):
-    fit = fit_model(model["shape"], model["grids"], btc)
-    t_travel = fit["theta"][0]
+def fit_and_derive(model, btc, path, table_1_row, inputs):
+    fit = fit_model(model["shape"], model["priors"], btc)
+    length = path["length"]
+    t_travel, (t_low, t_high) = fit["theta"][0], fit["ranges"][0]
     v = length / t_travel
     k = permeability(v, *table_1_row, inputs["mu"])
     alpha = model["dispersivity"](t_travel) if model["dispersivity"] else None
-    return {**fit, "model": model, "v": v, "k": k, "h_cubic": np.sqrt(12.0 * k),
-            "alpha": alpha, "rel_error": fit["errors"][0] / t_travel}
+    return {**fit, "model": model, "v": v, "v_range": (length / t_high, length / t_low),
+            "k": k, "k_range": (k * t_travel / t_high, k * t_travel / t_low),
+            "k_xyz": directional_permeability(v, path, *table_1_row, inputs["mu"]),
+            "h_cubic": np.sqrt(12.0 * k), "alpha": alpha}
 
 
-# Weighted least squares; A solved exactly, theta on a refined grid,
-# standard errors from s^2 (J^T J)^-1.
-def fit_model(shape, grids, btc, refinements=4, points=21, amplitude_range=(0.0, 3.0)):
+# Monte Carlo fit (Erol et al. 2022): triangular priors, weighted squared-error misfit;
+# the feasible set is every sample within `tolerance` of the best misfit.
+def fit_model(shape, priors, btc, samples=5000, tolerance=0.1, seed=0):
     t, y, weights = btc["t"], btc["y"], btc["weights"]
-
-    def best_amplitude(theta):
-        f = shape(t, *theta)
-        A = np.sum(weights * f * y) / max(np.sum(weights * f * f), 1e-300)
-        A = min(max(A, amplitude_range[0]), amplitude_range[1])
-        return A, np.sum(weights * (A * f - y) ** 2)
-
-    for _ in range(refinements + 1):
-        theta = min(itertools.product(*grids), key=lambda th: best_amplitude(th)[1])
-        grids = [refine(grid, value, points) for grid, value in zip(grids, theta)]
-    A, cost = best_amplitude(theta)
-    params = np.array([*theta, A])
-
-    def residuals(p):
-        return np.sqrt(weights) * (p[-1] * shape(t, *p[:-1]) - y)
-
-    J = jacobian(residuals, params)
-    s2 = cost / (len(t) - len(params))
-    errors = np.sqrt(np.abs(np.diag(np.linalg.pinv(J.T @ J))) * s2)
-    rmse = np.sqrt(np.mean((A * shape(t, *theta) - y) ** 2))
-    aic = len(t) * np.log(cost / len(t)) + 2 * len(params)
-    return {"theta": np.array(theta), "A": A, "errors": errors, "rmse": rmse, "aic": aic,
-            "mse": cost / len(t)}
-
-
-# One B&O fracture-matrix aperture [m] for the whole fault, fitted over all wells.
-def fit_shared_aperture(btcs, paths, inputs, rounds=3):
-    name = "Fracture-matrix - Bullivant & Sul. (1989)"
-
-    def total_mse(h):
-        changed = {**inputs, "h_bo_matrix": h}
-        total = 0.0
-        for well, btc in btcs.items():
-            model = build_models(changed, paths[well]["length"], btc["t"][-1], btc["t_peak"])[name]
-            total += fit_model(model["shape"], model["grids"], btc)["mse"]
-        return total
-
-    grid = np.geomspace(1e-5, 3e-3, 31)
-    for _ in range(rounds):
-        h = min(grid, key=total_mse)
-        grid = refine(grid, h, 11)
-    return h
-
-
-def refine(grid, value, points):
-    i = int(np.argmin(np.abs(grid - value)))
-    return np.linspace(grid[max(i - 1, 0)], grid[min(i + 1, len(grid) - 1)], points)
-
-
-def jacobian(func, p, step=1e-5):
-    columns = []
-    for i in range(len(p)):
-        dp = np.zeros_like(p)
-        dp[i] = step * max(abs(p[i]), 1e-3)
-        columns.append((func(p + dp) - func(p - dp)) / (2.0 * dp[i]))
-    return np.column_stack(columns)
+    lower, mode, upper = np.array(priors, dtype=float).T
+    thetas = np.random.default_rng(seed).triangular(lower, mode, upper, size=(samples, len(priors)))
+    curves = shape(t[None, :], *thetas.T[:, :, None])
+    misfit = np.sum(weights * (curves - y) ** 2, axis=1)
+    best = np.argmin(misfit)
+    feasible = thetas[misfit <= (1.0 + tolerance) * misfit[best]]
+    rmse = np.sqrt(np.mean((curves[best] - y) ** 2))
+    aic = len(t) * np.log(misfit[best] / len(t)) + 2 * len(priors)
+    return {"theta": thetas[best], "ranges": list(zip(feasible.min(axis=0), feasible.max(axis=0))),
+            "rmse": rmse, "aic": aic}
 
 
 # Darcy with Table 1: v [m/day], dz [m], dP [MPa] -> k [m2]. For Sauty this is k / phi.
@@ -303,30 +258,42 @@ def permeability(v, dz, dP, mu):
     return mu * (v / 86400.0) * dz / (dP * 1e6)
 
 
+# Erol et al. (2022) Eq. 24: k_i = u_i mu dx_i / dP; u along the path,
+# dx and dy from the fault crossings, dz from Table 1.
+def directional_permeability(v, path, dz, dP, mu):
+    u = v * np.abs(path["vector"]) / path["length"]
+    distances = np.array([*np.abs(path["vector"][:2]), dz])
+    return mu * (u / 86400.0) * distances / (dP * 1e6)
+
+
 # k / k0 per model, case and well. Viscosity needs no refit: k is proportional to it.
 def sensitivity_analysis(records, paths, fits, inputs, viscosities=(1.4e-4, 2.8e-4)):
-    symbols = {"alpha_L": "α_L", "h_single": "h", "h_bo_matrix": "h", "h_houseworth": "h",
-               "phi_m": "φ_m", "D_0": "D_0", "D_m": "D_m"}
+    symbols = {"alpha_L": "α_L", "alpha_T": "α_T", "h_single": "h", "h_bo_matrix": "h",
+               "h_houseworth": "h", "phi_m": "φ_m", "D_0": "D_0", "D_m": "D_m"}
     mu_label = f"μ {viscosities[0] * 1e4:g}–{viscosities[1] * 1e4:g}×$10^{{-4}}$ Pa·s"
     result = {}
     for well, (t, c) in records.items():
-        length, row = paths[well]["length"], inputs["table_1"][well]
+        path, row = paths[well], inputs["table_1"][well]
         btc = prepare_btc(t, c)
         data_cases = [prepare_btc(t, c, background_percentile=0.0),
                       prepare_btc(t, c, background_percentile=10.0),
                       prepare_btc(t, c, time_weights=False)]
         for name, fit in fits[well].items():
-            cases = [("L ±20%", inputs, length * f, btc) for f in (0.8, 1.2)]
-            cases += [("background / weighting", inputs, length, b) for b in data_cases]
-            cases += [(f"{symbols[key]} ×0.5 / ×2", {**inputs, key: inputs[key] * f}, length, btc)
+            cases = [("L ±20%", inputs, scaled(path, f), btc) for f in (0.8, 1.2)]
+            cases += [("background / weighting", inputs, path, b) for b in data_cases]
+            cases += [(f"{symbols[key]} ×0.5 / ×2", {**inputs, key: inputs[key] * f}, path, btc)
                       for key in fit["model"]["uncertain"] for f in (0.5, 2.0)]
             by_case = result.setdefault(name, {})
-            for label, changed, L, b in cases:
-                model = build_models(changed, L, b["t"][-1], b["t_peak"])[name]
-                k = fit_and_derive(model, b, L, row, changed)["k"]
+            for label, changed, p, b in cases:
+                model = build_models(changed, p, b["t"][-1], b["t_peak"])[name]
+                k = fit_and_derive(model, b, p, row, changed)["k"]
                 by_case.setdefault(label, {}).setdefault(well, []).append(k / fit["k"])
             by_case.setdefault(mu_label, {})[well] = [mu / inputs["mu"] for mu in viscosities]
     return result
+
+
+def scaled(path, factor):
+    return {**path, "length": path["length"] * factor, "vector": path["vector"] * factor}
 
 
 # ---------------------------------------------------------------- report
@@ -334,25 +301,27 @@ def sensitivity_analysis(records, paths, fits, inputs, viscosities=(1.4e-4, 2.8e
 # Final outcomes asked for in the project description, one row per well and model.
 def outcome_rows(fits, paths, sensitivity):
     md = 9.869233e-16      # 1 mD in m2
-    header = ["Well", "Model", "Azimuth (deg)", "Plunge (deg)", "v (m/d)", "v 95% (m/d)",
-              "alpha_L (m)", "alpha_T (m)", "phi_m", "h model (mm)", "k (mD)", "k 95% (mD)",
-              "k sensitivity (mD)", "k/k_min", "h cubic law (um)", "RMSE"]
+    header = ["Well", "Model", "Azimuth (deg)", "Plunge (deg)", "v (m/d)", "v range (m/d)",
+              "alpha_L (m)", "alpha_T (m)", "phi_m", "h model (mm)", "k (mD)", "k range (mD)",
+              "k sensitivity (mD)", "k_x (mD)", "k_y (mD)", "k_z (mD)", "k/k_min",
+              "h cubic law (um)", "RMSE"]
     rows = [header]
     for well, well_fits in fits.items():
         path = paths[well]
         for name, f in well_fits.items():
-            model, e = f["model"], 1.96 * f["rel_error"]
+            model = f["model"]
             ratios = [r for by_well in sensitivity[name].values() for r in by_well[well]]
             k_min = min(fits[w][name]["k"] for w in fits)
             rows.append([
                 well.upper(), model["short"], f"{path['azimuth']:.0f}", f"{path['plunge']:.0f}",
-                f"{f['v']:.2f}", f"{f['v'] * (1 - e):.2f}-{f['v'] * (1 + e):.2f}",
+                f"{f['v']:.2f}", "{:.2f}-{:.2f}".format(*f["v_range"]),
                 "-" if f["alpha"] is None else f"{f['alpha']:.0f}",
                 "-" if model["alpha_T"] is None else f"{model['alpha_T']:.0f}",
                 "-" if model["porosity"] is None else f"{model['porosity']:g}",
                 "-" if model["aperture"] is None else f"{model['aperture'] * 1e3:.3g}",
-                f"{f['k'] / md:.0f}", f"{f['k'] * (1 - e) / md:.0f}-{f['k'] * (1 + e) / md:.0f}",
+                f"{f['k'] / md:.0f}", "{:.0f}-{:.0f}".format(*(k / md for k in f["k_range"])),
                 f"{f['k'] * min(*ratios, 1.0) / md:.0f}-{f['k'] * max(*ratios, 1.0) / md:.0f}",
+                *(f"{k / md:.0f}" for k in f["k_xyz"]),
                 f"{f['k'] / k_min:.1f}", f"{f['h_cubic'] * 1e6:.1f}", f"{f['rmse']:.3f}"])
     return rows
 
@@ -366,21 +335,23 @@ def results_report(fits, paths, sensitivity, outcomes, inputs):
     for well, well_fits in fits.items():
         for name, f in well_fits.items():
             rows.append([well.upper(), short[name], f"{paths[well]['length']:.0f}",
-                         f"{f['theta'][0]:.1f}", f"{f['A']:.2f}", f"{f['rmse']:.3f}", f"{f['aic']:.0f}"])
-    fit_table = text_table(["Well", "Model", "L (m)", "t (d)", "A", "RMSE", "AIC"], rows)
+                         f"{f['theta'][0]:.1f}", "{:.1f}-{:.1f}".format(*f["ranges"][0]),
+                         f"{f['rmse']:.3f}", f"{f['aic']:.0f}"])
+    fit_table = text_table(["Well", "Model", "L (m)", "t (d)", "t range (d)", "RMSE", "AIC"], rows)
 
     rows = []
     for name in names:
         k = {w: fits[w][name]["k"] for w in fits}
         best = sum(min(fits[w], key=lambda n: fits[w][n]["aic"]) == name for w in fits)
         w_max, w_min = max(k, key=k.get), min(k, key=k.get)
+        spread = max((f["ranges"][0][1] - f["ranges"][0][0]) / (2 * f["theta"][0])
+                     for f in (fits[w][name] for w in fits))
         rows.append([short[name], f"{np.mean([fits[w][name]['rmse'] for w in fits]):.3f}",
-                     f"{best}/{len(fits)}",
-                     f"{100 * max(fits[w][name]['rel_error'] for w in fits):.1f}",
+                     f"{best}/{len(fits)}", f"{100 * spread:.1f}",
                      f"{np.exp(np.mean(np.log(list(k.values())))) / md:.0f}",
                      f"{k[w_max] / k[w_min]:.1f} ({w_max.upper()}/{w_min.upper()})"])
     model_table = text_table(
-        ["Model", "mean RMSE", "best AIC", "max SE t (%)", "k geomean (mD)", "k_max/k_min"], rows)
+        ["Model", "mean RMSE", "best AIC", "max t range (+-%)", "k geomean (mD)", "k_max/k_min"], rows)
 
     rows = []
     for name, by_case in sensitivity.items():
@@ -393,16 +364,16 @@ def results_report(fits, paths, sensitivity, outcomes, inputs):
     spread = max_angle([paths[w]["direction"] for w in inputs["producers"]])
     return "\n".join([
         "Final outcomes (also in outcomes.csv). Direction: A1 to producer in the fault.",
-        "alpha_L, alpha_T, phi_m: Table 2 (alpha_L for B&O single fracture includes Taylor dispersion);",
-        f"h model: Table 2, except B&O fracture-matrix ({inputs['h_bo_matrix'] * 1e3:.3f} mm, all wells);",
-        "k: Darcy with Table 1; 95% from the fit; sensitivity: range over all changes below;",
+        "alpha_L, alpha_T, phi_m, h: Table 2 (alpha_L for B&O single fracture includes Taylor dispersion);",
+        "ranges: Monte Carlo samples within 10% of the best misfit; sensitivity: all changes below;",
+        "k: Darcy with Table 1 dz; k_x, k_y, k_z: Erol et al. (2022) Eq. 24;",
         "k/k_min: anisotropy ratio against the slowest direction; h cubic law = sqrt(12 k)",
         text_table(outcomes[0], outcomes[1:]),
-        "Fit details (L: A1-producer distance in the fault; t: fitted travel time; A: amplitude)",
+        "Fit details (L: A1-producer distance in the fault; t: fitted travel time)",
         fit_table,
         "Model comparison (best AIC: wells where the model has the lowest AIC)",
         model_table,
-        f"The A1-producer directions span {spread:.0f} deg, too narrow to resolve a permeability tensor.",
+        f"The A1-producer directions span {spread:.0f} deg in the fault.",
         "",
         "Sensitivity: k / k0 over the five wells",
         sens_table,
@@ -452,7 +423,7 @@ def plot_fits(btc, fits, path):
         ax.plot(btc["t"], btc["y"], "o", color="k", mfc="none", ms=3.5, mew=0.6,
                 label="Measurement")
         for name, f in fits.items():
-            ax.plot(t_line, f["A"] * f["model"]["shape"](t_line, *f["theta"]),
+            ax.plot(t_line, f["model"]["shape"](t_line, *f["theta"]),
                     color="k", label=name, **f["model"]["style"])
         ax.set_xlim(0.0, 1000.0)
         ax.set_ylim(0.0, 1.1)
